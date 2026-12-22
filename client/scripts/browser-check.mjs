@@ -355,6 +355,49 @@ const checkPaper = async (browser, screen, viewport) => {
   await context.close();
 };
 
+/** Whatever takes the paper away, the HTML receipt has to be back, with no button left that does nothing. */
+const FAILURES = {
+  "losing the graphics card while the paper is held": async (page, box) => {
+    await page.mouse.move(box.x + 80, box.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 40, box.y + 180, { steps: 4 });
+    await page.evaluate(() => document.querySelector(".paper-canvas").getContext("webgl2").getExtension("WEBGL_lose_context").loseContext());
+  },
+  "failing to print again after a resize": async (page) => {
+    await page.evaluate(() => {
+      const original = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+        return type === "2d" ? null : original.call(this, type, ...rest);
+      };
+    });
+    await page.setViewportSize({ width: 1300, height: 900 });
+  },
+};
+
+const checkPaperFallback = async (browser, name, fail) => {
+  const where = `paper receipt, ${name}`;
+  const { context, page } = await openPage(browser, where, { viewport: SCREENS.desktop });
+  await withPaper(page);
+  await page.goto(`${BASE_URL}/es`, { waitUntil: "networkidle" });
+  const box = await printPaper(page);
+  if (box) {
+    await fail(page, box);
+    // Long enough for a frame left running to undo the cleanup.
+    await page.waitForTimeout(1000);
+    const left = await page.evaluate(() => ({
+      paper: document.querySelector("#work").dataset.paper,
+      printed: document.querySelector("#work").dataset.printed,
+      canvas: document.querySelectorAll(".paper-canvas").length,
+      button: !document.querySelector("[data-receipt-tear]").hidden,
+      opacity: getComputedStyle(document.querySelector("[data-receipt]")).opacity,
+    }));
+    if (left.paper || left.printed || left.canvas || left.button || left.opacity !== "1") {
+      report(where, `the HTML receipt did not come back clean: ${JSON.stringify(left)}`);
+    }
+  } else report(where, "it never got printed");
+  await context.close();
+};
+
 const startServer = async () => {
   // Anything already answering here would be checked instead of this build.
   const occupied = await fetch(BASE_URL).then(
@@ -394,6 +437,7 @@ try {
     await checkReducedMotion(browser, locale, SCREENS.desktop);
   }
   for (const [screen, viewport] of Object.entries(SCREENS)) await checkPaper(browser, screen, viewport);
+  for (const [name, fail] of Object.entries(FAILURES)) await checkPaperFallback(browser, name, fail);
 } catch (error) {
   report("browser check", error.message);
 } finally {

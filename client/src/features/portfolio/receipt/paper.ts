@@ -135,11 +135,12 @@ export const createPaper = (canvas: HTMLCanvasElement, context: WebGL2RenderingC
   const hand = createHand({ stage, canvas, view, sheets, onMove: wake });
 
   const clear = () => {
-    cancelAnimationFrame(frame);
-    frame = 0;
     clearFloor();
     hanging?.dispose();
     hanging = undefined;
+    // Last: letting go of a held sheet asks for one more frame.
+    cancelAnimationFrame(frame);
+    frame = 0;
     texture?.dispose();
     texture = undefined;
     delay = 0;
@@ -183,17 +184,29 @@ export const createPaper = (canvas: HTMLCanvasElement, context: WebGL2RenderingC
     wake();
   };
 
+  /** It runs on its own time, so nobody else would catch this and the receipt would stay invisible. */
+  const layoutOrGiveUp = () => {
+    try {
+      layout();
+    } catch (error) {
+      console.warn("The receipt goes back to flat:", error);
+      destroy();
+    }
+  };
+
   let resizing: ReturnType<typeof setTimeout> | undefined;
   const sizes = new ResizeObserver(() => {
     clearTimeout(resizing);
-    resizing = setTimeout(layout, hanging ? 150 : 0);
+    resizing = setTimeout(layoutOrGiveUp, hanging ? 150 : 0);
   });
   sizes.observe(stage);
   sizes.observe(receipt);
 
   // Out of sight, someone sweeps the floor.
   const sight = new IntersectionObserver(([entry]) => {
-    if (!entry.isIntersecting) clearFloor();
+    if (entry.isIntersecting || fallen.length === 0) return;
+    clearFloor();
+    wake();
   });
   sight.observe(stage);
 
