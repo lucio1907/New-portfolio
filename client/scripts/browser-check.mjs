@@ -1,7 +1,8 @@
 /**
  * Opens the production build in a real browser and fails on what the unit tests
  * and the HTML smoke test cannot see: scenes that crash, failed requests, content
- * that never appears, sideways scroll. Needs `npm run build` first and Google
+ * that never appears, sideways scroll, a paper receipt that cannot be torn or that
+ * traps a finger trying to scroll. Needs `npm run build` first and Google
  * Chrome installed. It starts its own server, so a stale one cannot answer for it.
  */
 import { spawn } from "node:child_process";
@@ -157,9 +158,28 @@ const checkCv = async (page, where) => {
   }
 };
 
+/** These visits read the HTML receipt, whatever graphics this machine has: the paper one has its own check. */
+const withoutPaper = (page) =>
+  page.addInitScript(() => {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+      return type === "webgl2" ? null : original.call(this, type, ...rest);
+    };
+  });
+
+/** The site asks not to get slow, emulated graphics, and those may be all a test machine has. */
+const withPaper = (page) =>
+  page.addInitScript(() => {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, options) {
+      return original.call(this, type, options && { ...options, failIfMajorPerformanceCaveat: false });
+    };
+  });
+
 const checkWithMotion = async (browser, locale, screen, viewport) => {
   const where = `/${locale} ${screen}`;
   const { context, page } = await openPage(browser, where, { viewport });
+  await withoutPaper(page);
   await page.goto(`${BASE_URL}/${locale}`, { waitUntil: "networkidle" });
 
   await checkStructure(page, where);
@@ -200,6 +220,184 @@ const checkReducedMotion = async (browser, locale, viewport) => {
   await context.close();
 };
 
+/** Scrolls until the receipt is printed whole and on screen, and returns where it is. */
+const printPaper = async (page) => {
+  await page.evaluate(() => {
+    const track = document.querySelector("#work");
+    const phone = window.innerWidth < 768;
+    const slot = document.querySelector(".receipt-slot").getBoundingClientRect();
+    const top = phone ? slot.top + window.scrollY - 90 : track.offsetTop + (track.offsetHeight - window.innerHeight) * 0.96;
+    window.scrollTo(0, top);
+  });
+  if (!(await settles(page, () => document.querySelector("#work").dataset.printed === "true"))) return null;
+  return page.locator("[data-receipt]").boundingBox();
+};
+
+/**
+ * The page's state cannot tell what reached the screen: Chrome may draw the paper
+ * whole and still cut its end off, by as much as the nav covers at the top.
+ */
+const paperEndIsOnScreen = async (page) => {
+  await page.evaluate(() => {
+    const { bottom } = document.querySelector(".receipt-slot").getBoundingClientRect();
+    // High enough for the nav to cover the canvas's top, which is what triggers it.
+    window.scrollBy(0, bottom - window.innerHeight * 0.6);
+  });
+  const box = await page.locator("[data-receipt]").boundingBox();
+  // Above the curled end, and below where the cut would be.
+  const spot = { x: Math.round(box.x + 30), y: Math.round(box.y + box.height - 40) };
+  // The sheet may still be swinging, but a cut never heals.
+  for (const deadline = Date.now() + SETTLE_MS; Date.now() < deadline; ) {
+    // The whole screen: asking for just a corner changes how Chrome draws it, and hides the cut.
+    const png = (await page.screenshot()).toString("base64");
+    const isPaper = await page.evaluate(
+      async ({ png, x, y }) => {
+        const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+        const context = new OffscreenCanvas(image.width, image.height).getContext("2d");
+        context.drawImage(image, 0, 0);
+        return Math.min(...context.getImageData(x, y, 1, 1).data) > 200;
+      },
+      { png, ...spot },
+    );
+    if (isPaper) return true;
+    await page.waitForTimeout(500);
+  }
+  return false;
+};
+
+const tornSheets = (count) => `(document.querySelector("#work").dataset.torn ?? "0") === "${count}"`;
+
+/** A torn sheet can land over the screenshot, where the browser would rather drag the picture. */
+const canGrabOverPicture = async (page) => {
+  const picture = await page.locator(".pos-shot").boundingBox();
+  for (let y = picture.y + picture.height - 6; y > picture.y; y -= 30) {
+    for (let x = picture.x + picture.width - 10; x > picture.x + picture.width / 2; x -= 60) {
+      await page.mouse.move(x, y);
+      if (!(await page.evaluate(() => document.querySelector(".pos-stage").dataset.hand === "open"))) continue;
+      await page.mouse.down();
+      await page.mouse.move(x - 50, y - 50, { steps: 10 });
+      const held = await page.evaluate(() => document.querySelector(".pos-stage").dataset.hand === "closed");
+      await page.mouse.up();
+      return held;
+    }
+  }
+  return false;
+};
+
+/** Prints the paper receipt and tears it with the mouse, the keyboard and, on phones, a finger that must still be able to scroll. */
+const checkPaper = async (browser, screen, viewport) => {
+  const phone = screen === "phone";
+  const where = `paper receipt, ${screen}`;
+  const { context, page } = await openPage(browser, where, { viewport, hasTouch: phone, isMobile: phone });
+  await withPaper(page);
+  await page.goto(`${BASE_URL}/es`, { waitUntil: "networkidle" });
+  // On screen but with nothing printed yet: a button here would do nothing.
+  await page.evaluate(() => {
+    const phone = window.innerWidth < 768;
+    const { top } = document.querySelector(phone ? ".receipt-slot" : "#work").getBoundingClientRect();
+    window.scrollBy(0, top - (phone ? window.innerHeight * 0.95 : 60));
+  });
+  const on = await settles(page, () => document.querySelector("#work").dataset.paper === "on");
+  await page.waitForTimeout(500);
+  if (on && (await page.locator("[data-receipt-tear]").isVisible())) report(where, "the tear button shows before there is paper to tear");
+  const box = await printPaper(page);
+  if (!box) {
+    report(where, "it never got printed");
+    await context.close();
+    return;
+  }
+
+  if (phone) {
+    if (!(await paperEndIsOnScreen(page))) report(where, "its end is cut off");
+    await printPaper(page);
+  }
+
+  const x = box.x + box.width * 0.3;
+  const y = box.y + box.height * 0.3;
+  if (phone) {
+    const touch = await context.newCDPSession(page);
+    const send = (type, touchPoints) => touch.send("Input.dispatchTouchEvent", { type, touchPoints });
+    const swipe = async (points) => {
+      await send("touchStart", [{ x, y }]);
+      for (const [dx, dy] of points) {
+        await send("touchMove", [{ x: x + dx, y: y + dy }]);
+        await page.waitForTimeout(16);
+      }
+      await send("touchEnd", []);
+    };
+    const steps = (count, at) => Array.from({ length: count }, (_, index) => at(index + 1));
+
+    const before = await page.evaluate(() => window.scrollY);
+    await swipe(steps(12, (step) => [0, step * -12]));
+    await page.waitForTimeout(400);
+    const after = await page.evaluate(() => window.scrollY);
+    if (after - before < 60) report(where, `swiping up over it scrolled ${after - before}px`);
+    if (!(await page.evaluate(tornSheets(0)))) report(where, "scrolling over it tore it");
+
+    await printPaper(page);
+    await swipe([...steps(8, (step) => [step * 8, 0]), ...steps(16, (step) => [64 + step * 4, step * 20])]);
+  } else {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x - 60, y - 40, { steps: 8 });
+    if (!(await page.evaluate(tornSheets(0)))) report(where, "bending it tore it");
+    // Down and to the left, to drop it over the screenshot.
+    await page.mouse.move(x - 420, y + 200, { steps: 10 });
+    await page.mouse.up();
+  }
+  if (!(await settles(page, tornSheets(1)))) report(where, "pulling did not tear it");
+  if (!(await settles(page, () => document.querySelector("#work").dataset.printed === "true"))) report(where, "it did not print another one");
+  if (!phone && !(await canGrabOverPicture(page))) report(where, "it cannot be grabbed where it covers the screenshot");
+
+  await page.locator("[data-receipt-tear]").press("Enter");
+  if (!(await settles(page, tornSheets(2)))) report(where, "the keyboard could not tear it");
+  await checkNoSidewaysScroll(page, where);
+  await context.close();
+};
+
+/** Whatever takes the paper away, the HTML receipt has to be back, with no button left that does nothing. */
+const FAILURES = {
+  "losing the graphics card while the paper is held": async (page, box) => {
+    await page.mouse.move(box.x + 80, box.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 40, box.y + 180, { steps: 4 });
+    await page.evaluate(() => document.querySelector(".paper-canvas").getContext("webgl2").getExtension("WEBGL_lose_context").loseContext());
+  },
+  "failing to print again after a resize": async (page) => {
+    await page.evaluate(() => {
+      const original = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+        return type === "2d" ? null : original.call(this, type, ...rest);
+      };
+    });
+    await page.setViewportSize({ width: 1300, height: 900 });
+  },
+};
+
+const checkPaperFallback = async (browser, name, fail) => {
+  const where = `paper receipt, ${name}`;
+  const { context, page } = await openPage(browser, where, { viewport: SCREENS.desktop });
+  await withPaper(page);
+  await page.goto(`${BASE_URL}/es`, { waitUntil: "networkidle" });
+  const box = await printPaper(page);
+  if (box) {
+    await fail(page, box);
+    // Long enough for a frame left running to undo the cleanup.
+    await page.waitForTimeout(1000);
+    const left = await page.evaluate(() => ({
+      paper: document.querySelector("#work").dataset.paper,
+      printed: document.querySelector("#work").dataset.printed,
+      canvas: document.querySelectorAll(".paper-canvas").length,
+      button: !document.querySelector("[data-receipt-tear]").hidden,
+      opacity: getComputedStyle(document.querySelector("[data-receipt]")).opacity,
+    }));
+    if (left.paper || left.printed || left.canvas || left.button || left.opacity !== "1") {
+      report(where, `the HTML receipt did not come back clean: ${JSON.stringify(left)}`);
+    }
+  } else report(where, "it never got printed");
+  await context.close();
+};
+
 const startServer = async () => {
   // Anything already answering here would be checked instead of this build.
   const occupied = await fetch(BASE_URL).then(
@@ -231,13 +429,15 @@ let server;
 let browser;
 try {
   server = await startServer();
-  browser = await chromium.launch({ channel: "chrome" });
+  browser = await chromium.launch({ channel: "chrome", args: ["--enable-unsafe-swiftshader"] });
   for (const locale of LOCALES) {
     for (const [screen, viewport] of Object.entries(SCREENS)) {
       await checkWithMotion(browser, locale, screen, viewport);
     }
     await checkReducedMotion(browser, locale, SCREENS.desktop);
   }
+  for (const [screen, viewport] of Object.entries(SCREENS)) await checkPaper(browser, screen, viewport);
+  for (const [name, fail] of Object.entries(FAILURES)) await checkPaperFallback(browser, name, fail);
 } catch (error) {
   report("browser check", error.message);
 } finally {
@@ -250,4 +450,4 @@ if (problems.length > 0) {
   for (const problem of problems) console.error(`::error::${problem}`);
   process.exit(1);
 }
-console.log(`Browser check passed: ${LOCALES.length} languages, ${Object.keys(SCREENS).length} screens, plus reduced motion.`);
+console.log(`Browser check passed: ${LOCALES.length} languages, ${Object.keys(SCREENS).length} screens, plus reduced motion and the paper receipt.`);

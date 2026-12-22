@@ -63,10 +63,14 @@ const PosChapter = () => {
           </div>
         </div>
         <div className="receipt-slot">
-          <div className="receipt-slit md:hidden" />
+          <div data-receipt-slit className="receipt-slit md:hidden" />
           <div className="receipt-clip">
             <Receipt />
           </div>
+          {/* The keyboard's way to do what the mouse does. Shown once there is paper to tear. */}
+          <button type="button" hidden data-receipt-tear className="receipt-tear">
+            {t("receipt.tear")}
+          </button>
         </div>
       </div>
     </PosScene>
