@@ -219,6 +219,61 @@ body {
     font-weight: 500;
   }
 
+  /* The sheet of paper that takes the receipt's place where WebGL can draw it.
+     The HTML one turns invisible but stays: it is what gets read and measured. */
+  .paper-canvas {
+    position: absolute;
+    left: 0;
+    width: 100%;
+    pointer-events: none;
+    visibility: hidden;
+    /* Does nothing to the picture. Without it, some graphics drivers make Chrome cut the
+       paper's end off, by as much as the opaque nav covers at the top. */
+    filter: opacity(1);
+  }
+  [data-paper="on"] .paper-canvas {
+    visibility: visible;
+  }
+  [data-paper="on"] .receipt {
+    opacity: 0;
+    pointer-events: none;
+    user-select: none;
+  }
+  /* Up and down always scrolls the page. Only a sideways drag may take the paper. */
+  [data-paper="on"] .pos-stage {
+    touch-action: pan-y pinch-zoom;
+  }
+  .pos-stage[data-hand] {
+    cursor: grab;
+    user-select: none;
+  }
+  .pos-stage[data-hand="closed"] {
+    cursor: grabbing;
+  }
+  .receipt-tear {
+    position: absolute;
+    inset: 12px 0 auto auto;
+    z-index: 1;
+    min-height: 44px;
+    padding-inline: 16px;
+    border-radius: 8px;
+    background: theme("colors.ink");
+    color: theme("colors.paper");
+    font-size: 14px;
+    font-weight: 500;
+  }
+  .receipt-tear:not(:focus-visible) {
+    clip-path: inset(50%);
+    pointer-events: none;
+  }
+
+  /* Floor for the torn receipts to land on. */
+  @media (max-width: 767px) {
+    .motion .pos-stage {
+      padding-bottom: 112px;
+    }
+  }
+
   @media (min-width: 768px) {
     .hero-name {
       font-size: 10vw;
